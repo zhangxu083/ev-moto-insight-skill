@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -86,6 +87,17 @@ class IssueTest(unittest.TestCase):
         self.assertEqual(issue["model"], "ninebot-example")
         self.assertEqual(issue["year"], 2027)
         self.assertEqual(issue["path"], str(report))
+
+    def test_publish_unicode_path_and_utf8_output(self):
+        self.root = self.base / "研究归档"
+        name = "仪表.png"
+        draft = self.draft(image_name=name, reference=f"assets/{name}")
+        result = subprocess.run(self.command("publish", draft), capture_output=True,
+                                env={**os.environ, "PYTHONIOENCODING": "ascii"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = Path(json.loads(result.stdout.decode("utf-8"))["path"])
+        self.assertEqual(report.parent.parent, self.root)
+        self.assertEqual((report.parent / "assets" / name).read_bytes(), png())
 
     def test_topic_and_covered_history(self):
         self.run_cli("publish", self.draft())
