@@ -93,9 +93,11 @@ class IssueTest(unittest.TestCase):
         report = self.root / "2027-01-01/两轮车研究-2027-01-01.md"
         self.assertEqual(result["path"], str(report))
         self.assertEqual(result["summary"], "本期研究摘要")
+        self.assertEqual(result["images"], [{"alt": "仪表图", "path": str(report.parent / "assets/dashboard.png")}])
         self.assertEqual(report.read_bytes(), draft.read_bytes())
         self.assertEqual((report.parent / "assets/dashboard.png").read_bytes(), png())
-        self.assertEqual(self.run_cli("publish", draft)["status"], "already_published")
+        self.assertEqual(self.run_cli("publish", draft), {"date": "2027-01-01", "path": str(report),
+                                                            "summary": "本期研究摘要", "status": "already_published"})
         self.run_cli("publish", self.draft(title="不同内容"), succeeds=False)
         self.assertEqual(report.read_bytes(), draft.read_bytes())
         issue, = self.history()
@@ -103,6 +105,47 @@ class IssueTest(unittest.TestCase):
         self.assertEqual(issue["model"], "ninebot-example")
         self.assertEqual(issue["year"], 2027)
         self.assertEqual(issue["path"], str(report))
+        self.assertNotIn("images", issue)
+
+    def test_preview_archived_issue(self):
+        result = self.run_cli("publish", self.draft())
+        (self.root / "2027-01-02").mkdir()
+        before = {path: (path.stat().st_mtime_ns, path.read_bytes() if path.is_file() else None)
+                  for path in self.root.rglob("*")}
+        preview = self.run_cli("preview", "2027-01-01")
+        self.assertEqual(preview, {key: result[key] for key in ("date", "path", "summary", "images")})
+        after = {path: (path.stat().st_mtime_ns, path.read_bytes() if path.is_file() else None)
+                 for path in self.root.rglob("*")}
+        self.assertEqual(after, before)
+
+    def test_preview_rejects_invalid_archive(self):
+        self.assertIn("date", self.run_cli("preview", "../2027-01-01", succeeds=False))
+        self.assertIn("day", self.run_cli("preview", "2027-02-30", succeeds=False))
+        self.assertIn("2027-01-01", self.run_cli("preview", "2027-01-01", succeeds=False))
+        self.assertFalse(self.root.exists())
+
+        result = self.run_cli("publish", self.draft())
+        report = Path(result["path"])
+        original = report.read_text(encoding="utf-8")
+        image = report.parent / "assets/dashboard.png"
+        for changed in (original.replace("2027-01-01", "2027-01-02"),
+                        original.replace("assets/dashboard.png", "assets/../dashboard.png")):
+            report.write_text(changed, encoding="utf-8")
+            self.assertIn("ev-moto-insight:", self.run_cli("preview", "2027-01-01", succeeds=False))
+        report.write_text(original, encoding="utf-8")
+        image.write_bytes(b"invalid")
+        self.assertIn("图片内容损坏", self.run_cli("preview", "2027-01-01", succeeds=False))
+        image.unlink()
+        self.assertIn("图片缺失", self.run_cli("preview", "2027-01-01", succeeds=False))
+        target = self.base / "outside.png"
+        target.write_bytes(png())
+        try:
+            image.symlink_to(target)
+        except OSError as error:
+            if os.name != "nt" or getattr(error, "winerror", None) not in {5, 1314}:
+                raise
+        else:
+            self.assertIn("路径不安全", self.run_cli("preview", "2027-01-01", succeeds=False))
 
     def test_publish_unicode_path_and_utf8_output(self):
         self.root = self.base / "研究归档"
@@ -219,6 +262,12 @@ class IssueTest(unittest.TestCase):
         self.assertEqual(result["status"], "published")
         report = Path(result["path"])
         archived_assets = report.parent / "assets"
+        self.assertEqual(result["images"], [
+            {"alt": alt, "path": str(archived_assets / name)}
+            for alt, name in (("仪表图", "dashboard-2.webp"), ("原图", "dashboard.webp"),
+                              ("照片", "dashboard-3.webp"), ("小图", "tiny.png"), ("宽图", "wide.png"))
+        ])
+        self.assertEqual(self.run_cli("preview", "2027-01-01")["images"], result["images"])
         archived = report.read_bytes()
         self.assertEqual(draft.read_bytes(), draft_bytes)
         self.assertEqual((assets / "dashboard.png").read_bytes(), large.getvalue())
@@ -248,7 +297,10 @@ class IssueTest(unittest.TestCase):
             decoded.load()
             self.assertEqual(decoded.size, (96, 128))
             self.assertEqual(decoded.getexif().get(274, 1), 1)
-        self.assertEqual(self.run_cli("publish", draft, compact=True)["status"], "already_published")
+        self.assertEqual(self.run_cli("publish", draft, compact=True), {
+            "date": result["date"], "path": result["path"], "summary": result["summary"],
+            "status": "already_published"
+        })
         self.run_cli("publish", draft, succeeds=False)
         metadata = PngImagePlugin.PngInfo()
         metadata.add_text("test", "new source metadata")
