@@ -88,6 +88,17 @@ def is_link(path):
                                  path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
+def read_archived_issue(root, day):
+    report = archive_path(root, day)
+    if is_link(report.parent) or is_link(report) or not report.is_file():
+        raise ValueError(f"日期目录缺少有效归档报告：{report.parent}")
+    metadata, body = read_document(report.read_bytes())
+    if metadata["date"] != day:
+        raise ValueError(f"报告日期与目录不一致：{report}")
+    metadata["path"] = str(report)
+    return metadata, body
+
+
 def read_history(root):
     issues = []
     if not root.exists():
@@ -95,14 +106,7 @@ def read_history(root):
     for folder in sorted(root.iterdir()):
         if not DATE_PATTERN.fullmatch(folder.name):
             continue
-        report = archive_path(root, folder.name)
-        if is_link(folder) or is_link(report) or not report.is_file():
-            raise ValueError(f"日期目录缺少有效归档报告：{folder}")
-        metadata, body = read_document(report.read_bytes())
-        if metadata["date"] != folder.name:
-            raise ValueError(f"报告日期与目录不一致：{report}")
-        metadata["path"] = str(report)
-        issues.append((metadata, body))
+        issues.append(read_archived_issue(root, folder.name))
     return issues
 
 
@@ -188,6 +192,24 @@ def read_images(body, assets):
             raise ValueError(f"图片内容损坏或与扩展名不符：{reference}")
         images[name] = content
     return images
+
+
+def image_entries(body, report):
+    entries = {}
+    for alt, reference in IMAGE_PATTERN.findall(body):
+        entries.setdefault(reference, {"alt": alt, "path": str(report.parent / reference)})
+    return list(entries.values())
+
+
+def preview(root, day):
+    if not DATE_PATTERN.fullmatch(day):
+        raise ValueError("date 必须为 YYYY-MM-DD")
+    date.fromisoformat(day)
+    metadata, body = read_archived_issue(root, day)
+    report = Path(metadata["path"])
+    read_images(body, report.parent / "assets")
+    return {"date": day, "path": metadata["path"], "summary": metadata["summary"],
+            "images": image_entries(body, report)}
 
 
 def comparable_body(body):
@@ -322,7 +344,7 @@ def publish(root, draft, compact=False):
             for name, content in images.items():
                 (stage / "assets" / name).write_bytes(content)
             stage.rename(report.parent)
-        return {**result, "status": "published"}
+        return {**result, "status": "published", "images": image_entries(body, report)}
 
 
 def main():
@@ -332,6 +354,9 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     history = commands.add_parser("history")
     history.add_argument("--root", type=Path, default=DEFAULT_ROOT)
+    inspection = commands.add_parser("preview")
+    inspection.add_argument("date")
+    inspection.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     publication = commands.add_parser("publish")
     publication.add_argument("draft", type=Path)
     publication.add_argument("--compact", action="store_true", help="将图片转换为更小的 WebP 文件")
@@ -342,6 +367,8 @@ def main():
         if args.command == "history":
             result = {"date": datetime.now(timezone(timedelta(hours=8))).date().isoformat(),
                       "issues": [issue for issue, _ in read_history(root)]}
+        elif args.command == "preview":
+            result = preview(root, args.date)
         else:
             result = publish(root, args.draft.expanduser(), args.compact)
         print(json.dumps(result, ensure_ascii=False, indent=2))
