@@ -8,7 +8,7 @@
 
 适用于已开通 Skill 导入能力的飞书原生 AI 助手、智能伙伴（Aily）及 AI 同事。无需安装 Hermes 或 Python。通过飞书与 Hermes 机器人对话的用户，请使用后文的 Hermes 安装和本地归档步骤。
 
-已有 `ev-moto-insight.zip` 时直接上传。安装包根目录只需一个 `SKILL.md`。没有安装包时，可[下载 SKILL.md 原文件](https://raw.githubusercontent.com/zhangxu083/ev-moto-insight-skill/main/SKILL.md)，保留文件名，将此文件单独压缩为 `ev-moto-insight.zip`。维护者可在干净的仓库根目录执行 `python -m zipfile -c ev-moto-insight.zip SKILL.md` 生成安装包。
+已有 `ev-moto-insight.zip` 时直接上传。安装包根目录只需一个 `SKILL.md`。没有安装包时，可[下载 SKILL.md 原文件](https://raw.githubusercontent.com/zhangxu083/ev-moto-insight-skill/main/SKILL.md)，保留文件名，将此文件单独压缩为 `ev-moto-insight.zip`。维护者可在干净的仓库根目录生成安装包，macOS 和 Linux 使用 `python3 -m zipfile -c ev-moto-insight.zip SKILL.md`，Windows 使用 `py -3 -m zipfile -c ev-moto-insight.zip SKILL.md`（没有 `py` 命令时使用 `python -m zipfile -c ev-moto-insight.zip SKILL.md`）。
 
 根据使用的产品选择安装入口。
 
@@ -53,7 +53,7 @@ flowchart LR
 - 国内品牌及其海外版，包括九号、雅迪、极核、小牛等品牌的电摩、电轻摩、电动自行车和电助力自行车。
 - App、仪表、车控、云端、OTA，以及有实际使用场景的 AI 功能。
 - 选题满分 100 分，其中新品时效 40 分、智能化 AI 落地 35 分、研发可复用性 15 分、可信关注度 10 分。
-- 每期包含产品或场景图片、Mermaid 软件链路、异常场景与验收、同口径竞品对比和具体研发机会。
+- 每期包含产品或场景图片（注明来源）、软件调用链或状态流、异常场景与验收、同口径竞品对比和具体研发机会。软件链路使用 Mermaid 绘制，原生飞书不支持 Mermaid 时可使用原生流程图或简短箭头链路。原生飞书无法嵌入图片时，保留图注和已核实的公开图源链接，并标明图片未嵌入。无法确认图源时说明缺失原因。
 - 同一车型可以连载手机钥匙、仪表导航、OTA 等不同专题。选题前读取历史，同专题重访需要可核实的新证据和此前未讲过的要点。
 
 ## 安装到 Hermes
@@ -185,4 +185,4 @@ Agent 通常会自动完成归档。如果你已经按规定格式准备好 `DRA
 
 测试覆盖历史读取、同日重试、专题与已讲要点去重、图片校验和并发归档。正常输出应包含实际运行的用例并以 `OK` 结束。`FAILED` 或 `Ran 0 tests` 表示测试未通过。
 
-完整的选题规则、报告格式和归档约定见 [SKILL.md](SKILL.md)。
+完整的选题规则、报告要求和飞书原生执行约定见 [SKILL.md](SKILL.md)。本地草稿格式、归档和会话图片展示约定见 [references/local.md](references/local.md)。
