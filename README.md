@@ -29,21 +29,47 @@ flowchart LR
 
 ## 安装到 Hermes
 
-需要 macOS、Python 3.9+、Git 和 Hermes。归档脚本使用 Python 标准库及 macOS 自带的 `/usr/bin/sips`，无需安装第三方 Python 库。Agent 需要能访问公开网页、读写本地文件、执行 Python 命令并预览图片，还需要能获取产品图或绘制示意图。
+支持 macOS、Linux 和 Windows，使用 Python 3.9+ 和 Git。发布报告需安装 `requirements.txt` 中的 Pillow（10.4.0 或以上，支持 WebP）。`history` 只使用 Python 标准库，无需另行安装时区数据。macOS 上没有 Pillow 时，普通归档可使用系统自带的 `/usr/bin/sips` 验证图片。
 
-首次安装时执行以下命令。
+Hermes Agent 需要能访问公开网页、读写本地文件、执行 Python 命令并预览图片，还需要能获取产品图或绘制示意图。以 Hermes 的默认 Skill 目录为例，首次安装时执行以下命令。单独使用归档脚本时，也可以将仓库克隆到其他目录。
+
+macOS 和 Linux（Shell）
 
 ```bash
 mkdir -p "$HOME/.hermes/skills"
 git clone https://github.com/zhangxu083/ev-moto-insight-skill.git "$HOME/.hermes/skills/ev-moto-insight"
+cd "$HOME/.hermes/skills/ev-moto-insight"
+python3 -m venv "$HOME/.venvs/ev-moto-insight"
+issue_python="$HOME/.venvs/ev-moto-insight/bin/python"
+"$issue_python" -m pip install -r requirements.txt
+"$issue_python" -c "from PIL import features; assert features.check('webp')"
 ```
 
-在临时目录检查归档脚本能否正常读取历史。
+Windows（PowerShell）
+
+```powershell
+New-Item -ItemType Directory -Force -Path "$HOME/.hermes/skills" | Out-Null
+git clone https://github.com/zhangxu083/ev-moto-insight-skill.git "$HOME/.hermes/skills/ev-moto-insight"
+Set-Location "$HOME/.hermes/skills/ev-moto-insight"
+py -3 -m venv "$HOME/.venvs/ev-moto-insight"
+$issue_python = "$HOME/.venvs/ev-moto-insight/Scripts/python.exe"
+& $issue_python -m pip install -r requirements.txt
+& $issue_python -c "from PIL import features; assert features.check('webp')"
+```
+
+Windows 没有 `py` 命令时，使用 `python -m venv "$HOME/.venvs/ev-moto-insight"`。最后一个命令检查 Pillow 能否使用 WebP，正常时没有输出，非零退出时需检查依赖。Python 依赖安装在仓库外的独立虚拟环境中，Hermes 调用归档脚本时可以直接使用该环境的解释器。
+
+在临时目录检查归档脚本能否正常读取历史，继续使用当前终端中的 `issue_python`。
 
 ```bash
-cd "$HOME/.hermes/skills/ev-moto-insight"
 test_root="$(mktemp -d)"
-python3 scripts/issue.py history --root "$test_root"
+"$issue_python" scripts/issue.py history --root "$test_root"
+```
+
+```powershell
+$test_root = Join-Path ([System.IO.Path]::GetTempPath()) ("ev-moto-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $test_root | Out-Null
+& $issue_python scripts/issue.py history --root $test_root
 ```
 
 自检通过时返回 JSON，其中 `date` 是当天上海日期，`issues` 是空数组。若未返回这两个字段，或 `issues` 不是空数组，需检查命令输出。
@@ -56,7 +82,7 @@ python3 scripts/issue.py history --root "$test_root"
 
 Agent 负责联网调研、阅读历史、判断证据、准备图文稿。公开资料不足以支持一期有新发现的研究时，Agent 会停止归档。Python 脚本负责读取归档记录，校验本地图片和报告格式，检查重复内容并保存报告。归档脚本还会拒绝用不同稿件覆盖同一天的报告。
 
-默认归档根目录为 `~/KnowledgeBase/02-Wiki/电动两轮车产品研究`。你可以在提示词中指定其他位置，上面的例子使用 `~/ev-moto-research`。归档产物如下。
+归档脚本省略 `--root` 时使用 `~/KnowledgeBase/02-Wiki/电动两轮车产品研究`。如果你没有现有知识库，也没有指定其他目录，Skill 会选择 `~/ev-moto-research` 作为独立归档目录，并显式传入 `--root`。归档产物如下。
 
 ```text
 <归档根目录>/
@@ -66,28 +92,44 @@ Agent 负责联网调研、阅读历史、判断证据、准备图文稿。公�
         └── <本期图片文件>
 ```
 
-使用现有知识库时，Agent 按知识库的 `AGENTS.md`（如存在）维护索引和日志。归档成功后会返回报告绝对路径和摘要。当前 Skill 不会主动推送微信或创建定时任务。定时调用与消息投递可以由 Hermes 另行配置并授权。
+归档以 Markdown 及同层 `assets/` 图片为准，`history` 直接从 Markdown 读取归档信息，省去维护数据库副本的空间。Pillow 支持 WebP 时，Skill 默认对新增报告使用 `publish --compact` 尝试压缩图片。手动执行脚本时，普通 `publish` 按原始字节保存图片。
+
+使用现有知识库时，Agent 按知识库的 `AGENTS.md`（如存在）维护索引和日志。使用独立归档目录时，无需创建知识库索引或日志。归档成功后会返回报告绝对路径和摘要。当前 Skill 不会主动推送微信或创建定时任务。定时调用与消息投递可以由 Hermes 另行配置并授权。
 
 ## 命令与测试
 
-在 Skill 目录查看指定归档根的历史。
+在 Skill 目录查看指定归档根的历史。如果重新打开了终端，先按安装步骤设置 `issue_python`。
 
 ```bash
-python3 scripts/issue.py history --root "$HOME/ev-moto-research"
+"$issue_python" scripts/issue.py history --root "$HOME/ev-moto-research"
 ```
 
-Agent 通常会自动完成归档。如果你已经按规定格式准备好 `DRAFT.md` 和同层 `assets/`，可以手动执行发布。将 `/path/to/DRAFT.md` 替换为草稿实际路径。
+```powershell
+& $issue_python scripts/issue.py history --root "$HOME/ev-moto-research"
+```
+
+Agent 通常会自动完成归档。如果你已经按规定格式准备好 `DRAFT.md` 和同层 `assets/`，可以手动执行发布。将示例中的草稿路径替换为实际路径。
 
 ```bash
-python3 scripts/issue.py publish /path/to/DRAFT.md --root "$HOME/ev-moto-research"
+"$issue_python" scripts/issue.py publish /path/to/DRAFT.md --root "$HOME/ev-moto-research" --compact
 ```
 
-`history` 和 `publish` 使用同一个 `--root`。省略 `--root` 即使用默认归档根目录。`publish` 成功时返回 `published`，同日相同稿件返回 `already_published`。校验或去重失败时会输出原因。
+```powershell
+& $issue_python scripts/issue.py publish "C:/path/to/DRAFT.md" --root "$HOME/ev-moto-research" --compact
+```
+
+`--compact` 将 JPEG、PNG 图片尝试转换为质量参数为 88 的 WebP，保留分辨率，并在转换后文件更小时才采用。原本是 WebP 的图片直接保留。脚本自动更新归档正文的图片引用，并在转换成功时记录源稿指纹 `ev_moto_source_sha256`，草稿中不要填写该字段。重编码可能损失细节，含小字、仪表界面等重要细节的图片，应先在独立临时归档中预览，结束后清理此次试发布的副本。希望保持原始图片字节时，去掉 `--compact`。两种方式均无需迁移以前归档的报告或图片。
+
+`history` 和 `publish` 使用同一个 `--root`。省略 `--root` 即使用默认归档根目录。`publish` 成功时返回 `published`，同日相同稿件返回 `already_published`。重试同一稿件时沿用相同的解释器及发布参数。校验或去重失败时会输出原因，归档拒绝覆盖当天的其他内容。Windows 的归档根目录会保留 `.ev-moto-insight.lock` 文件，用于协调并发发布。
 
 在 Skill 目录运行单元测试。测试使用临时归档目录。
 
 ```bash
-python3 -B -m unittest discover -s tests -v
+"$issue_python" -B -m unittest discover -s tests -v
+```
+
+```powershell
+& $issue_python -B -m unittest discover -s tests -v
 ```
 
 测试覆盖历史读取、同日重试、专题与已讲要点去重、图片校验和并发归档。正常输出应包含实际运行的用例并以 `OK` 结束。`FAILED` 或 `Ran 0 tests` 表示测试未通过。
