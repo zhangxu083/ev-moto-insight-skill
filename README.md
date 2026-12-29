@@ -35,7 +35,7 @@ flowchart LR
 
 ```bash
 mkdir -p "$HOME/.hermes/skills"
-git clone https://github.com/zhangxu083/ev-moto-insight.git "$HOME/.hermes/skills/ev-moto-insight"
+git clone https://github.com/zhangxu083/ev-moto-insight-skill.git "$HOME/.hermes/skills/ev-moto-insight"
 ```
 
 在临时目录检查归档脚本能否正常读取历史。
