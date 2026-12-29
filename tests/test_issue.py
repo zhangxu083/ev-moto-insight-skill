@@ -1,4 +1,5 @@
 import base64
+import io
 import json
 import os
 import struct
@@ -11,6 +12,18 @@ from pathlib import Path
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "issue.py"
+JPEG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsK"
+    "CwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQU"
+    "FBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAABAAED"
+    "ASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAj/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QA"
+    "FQEBAQAAAAAAAAAAAAAAAAAABwn/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCd"
+    "AAYqm//Z")
+WEBP = base64.b64decode("UklGRhwAAABXRUJQVlA4TA8AAAAvAUAAAAcQ/Y/+ByKi/wEA")
+try:
+    from PIL import Image, PngImagePlugin, features
+except ImportError:
+    Image = None
 
 
 def png():
@@ -48,14 +61,17 @@ class IssueTest(unittest.TestCase):
             f"![仪表图]({reference})\n", encoding="utf-8")
         return path
 
-    def command(self, command, draft=None):
+    def command(self, command, draft=None, *, compact=False):
         args = [sys.executable, str(SCRIPT), command]
         if draft is not None:
             args.append(str(draft))
+        if compact:
+            args.append("--compact")
         return args + ["--root", str(self.root)]
 
-    def run_cli(self, command, draft=None, *, succeeds=True):
-        result = subprocess.run(self.command(command, draft), capture_output=True, text=True)
+    def run_cli(self, command, draft=None, *, succeeds=True, compact=False):
+        result = subprocess.run(self.command(command, draft, compact=compact), capture_output=True,
+                                encoding="utf-8")
         if succeeds:
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
@@ -122,8 +138,12 @@ class IssueTest(unittest.TestCase):
     def test_images_and_path_safety(self):
         for kwargs in ({"image": None}, {"image": b"<html>404</html>"},
                        {"image": png()[:-4]}, {"image": png()[:45] + png()[-12:]},
+                       {"image": png()[:50] + bytes([png()[50] ^ 1]) + png()[51:]},
                        {"reference": "../dashboard.png"},
                        {"reference": "assets/../dashboard.png"},
+                       {"reference": "assets/C:dashboard.png"},
+                       {"reference": "assets/dashboard.png:stream.jpg"},
+                       {"reference": "assets/CON.png"},
                        {"reference": "https://example.org/dashboard.png"}):
             with self.subTest(kwargs=kwargs):
                 self.run_cli("publish", self.draft(**kwargs), succeeds=False)
@@ -132,31 +152,119 @@ class IssueTest(unittest.TestCase):
         target = self.base / "outside.png"
         target.write_bytes(png())
         path.unlink()
-        path.symlink_to(target)
-        self.run_cli("publish", draft, succeeds=False)
+        try:
+            path.symlink_to(target)
+        except OSError as error:
+            if os.name != "nt" or getattr(error, "winerror", None) not in {5, 1314}:
+                raise
+        else:
+            self.run_cli("publish", draft, succeeds=False)
         no_image = self.draft()
-        no_image.write_text(no_image.read_text().split("![")[0], encoding="utf-8")
+        no_image.write_text(no_image.read_text(encoding="utf-8").split("![")[0], encoding="utf-8")
         self.run_cli("publish", no_image, succeeds=False)
         self.assertEqual(self.history(), [])
         self.assertEqual(self.run_cli("publish", self.draft())["status"], "published")
 
     def test_jpeg_and_webp_decoding(self):
-        source = self.base / "source.png"
-        jpeg = self.base / "photo.jpg"
-        source.write_bytes(png())
-        result = subprocess.run(["/usr/bin/sips", "-s", "format", "jpeg", str(source),
-                                 "--out", str(jpeg)], capture_output=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        webp = base64.b64decode("UklGRhwAAABXRUJQVlA4TA8AAAAvAUAAAAcQ/Y/+ByKi/wEA")
         for name, image in (("photo.jpg", png()), ("photo.jpg", b"\xff\xd8\xffinvalid\xff\xd9"),
-                            ("photo.webp", webp[:-2])):
+                            ("photo.webp", WEBP[:-2])):
             self.run_cli("publish", self.draft(image=image, image_name=name,
                                                reference=f"assets/{name}"), succeeds=False)
-        for idx, (name, image) in enumerate((("photo.jpg", jpeg.read_bytes()), ("photo.webp", webp)), 1):
+        for idx, (name, image) in enumerate((("photo.jpg", JPEG), ("photo.webp", WEBP)), 1):
             draft = self.draft(f"2027-01-0{idx}", model=f"example-{idx}", text=f"研究车型{idx}",
                                image=image, image_name=name, reference=f"assets/{name}")
             result = self.run_cli("publish", draft)
             self.assertEqual((Path(result["path"]).parent / "assets" / name).read_bytes(), image)
+
+    @unittest.skipUnless(Image is not None and features.check("webp"), "Pillow with WebP is required")
+    def test_reject_animated_images(self):
+        frames = [Image.new("RGB", (10, 10), color) for color in ("red", "blue")]
+        for suffix, format_name in ((".png", "PNG"), (".webp", "WEBP")):
+            with self.subTest(suffix=suffix):
+                output = io.BytesIO()
+                frames[0].save(output, format_name, save_all=True, append_images=frames[1:], duration=100)
+                name = "animated" + suffix
+                self.run_cli("publish", self.draft(image=output.getvalue(), image_name=name,
+                                                   reference=f"assets/{name}"), succeeds=False)
+
+    @unittest.skipUnless(Image is not None and features.check("webp"), "Pillow with WebP is required")
+    def test_compact_archive(self):
+        original = Image.new("RGBA", (128, 96), (200, 2, 50, 120))
+        large = io.BytesIO()
+        original.save(large, "PNG", compress_level=0)
+        draft = self.draft(image=large.getvalue(), text="图片文件名 assets/dashboard.png 保持不变。")
+        assets = draft.parent / "assets"
+        jpeg = io.BytesIO()
+        photo = Image.new("RGB", (128, 96), "red")
+        exif = photo.getexif()
+        exif[274] = 6
+        photo.save(jpeg, "JPEG", exif=exif)
+        tiny = io.BytesIO()
+        Image.new("RGBA", (1, 1), (200, 2, 50, 20)).save(tiny, "PNG")
+        wide = io.BytesIO()
+        Image.new("RGB", (16384, 1), "red").save(wide, "PNG")
+        for name, image in (("dashboard.jpg", jpeg.getvalue()), ("dashboard.webp", WEBP),
+                            ("tiny.png", tiny.getvalue()), ("wide.png", wide.getvalue())):
+            (assets / name).write_bytes(image)
+        draft_text = draft.read_text(encoding="utf-8") + (
+            "![原图](assets/dashboard.webp)\n![照片](assets/dashboard.jpg)\n"
+            "![重复](assets/dashboard.png)\n![小图](assets/tiny.png)\n![宽图](assets/wide.png)\n")
+        draft_bytes = draft_text.replace("\n", "\r\n").encode("utf-8-sig")
+        draft.write_bytes(draft_bytes.replace(b"tags: [research]", b"ev_moto_source_sha256: existing\r\ntags: [research]"))
+        self.run_cli("publish", draft, compact=True, succeeds=False)
+        self.assertFalse(self.root.exists())
+        draft.write_bytes(draft_bytes)
+
+        result = self.run_cli("publish", draft, compact=True)
+        self.assertEqual(result["status"], "published")
+        report = Path(result["path"])
+        archived_assets = report.parent / "assets"
+        archived = report.read_bytes()
+        self.assertEqual(draft.read_bytes(), draft_bytes)
+        self.assertEqual((assets / "dashboard.png").read_bytes(), large.getvalue())
+        lines = archived.decode("utf-8-sig").splitlines(keepends=True)
+        source_hash, = [line for line in lines if line.startswith("ev_moto_source_sha256: ")]
+        self.assertRegex(source_hash, r"^ev_moto_source_sha256: [a-f0-9]{64}\r\n$")
+        expected = draft_bytes.replace("![仪表图](assets/dashboard.png)".encode(),
+                                       "![仪表图](assets/dashboard-2.webp)".encode())
+        expected = expected.replace("![重复](assets/dashboard.png)".encode(),
+                                    "![重复](assets/dashboard-2.webp)".encode())
+        expected = expected.replace(b"](assets/dashboard.jpg)", b"](assets/dashboard-3.webp)")
+        self.assertEqual(archived.replace(source_hash.encode(), b""), expected)
+        self.assertEqual(set(path.name for path in archived_assets.iterdir()),
+                         {"dashboard.webp", "dashboard-2.webp", "dashboard-3.webp", "tiny.png", "wide.png"})
+        for name, image in (("dashboard.webp", WEBP), ("tiny.png", tiny.getvalue()),
+                            ("wide.png", wide.getvalue())):
+            self.assertEqual((archived_assets / name).read_bytes(), image)
+        converted = archived_assets / "dashboard-2.webp"
+        self.assertLess(converted.stat().st_size, len(large.getvalue()))
+        with Image.open(converted) as decoded:
+            decoded.load()
+            self.assertEqual(decoded.size, original.size)
+            self.assertEqual(decoded.getpixel((0, 0))[3], 120)
+        converted = archived_assets / "dashboard-3.webp"
+        self.assertLess(converted.stat().st_size, len(jpeg.getvalue()))
+        with Image.open(converted) as decoded:
+            decoded.load()
+            self.assertEqual(decoded.size, (96, 128))
+            self.assertEqual(decoded.getexif().get(274, 1), 1)
+        self.assertEqual(self.run_cli("publish", draft, compact=True)["status"], "already_published")
+        self.run_cli("publish", draft, succeeds=False)
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_text("test", "new source metadata")
+        original.save(assets / "dashboard.png", "PNG", pnginfo=metadata, compress_level=0)
+        self.run_cli("publish", draft, compact=True, succeeds=False)
+        self.assertEqual(report.read_bytes(), archived)
+        self.assertEqual(len(self.history()), 1)
+
+    @unittest.skipUnless(Image is not None and features.check("webp"), "Pillow with WebP is required")
+    def test_compact_no_image_change(self):
+        draft = self.draft(image=WEBP, image_name="dashboard.webp", reference="assets/dashboard.webp")
+        result = self.run_cli("publish", draft, compact=True)
+        report = Path(result["path"])
+        self.assertEqual(report.read_bytes(), draft.read_bytes())
+        self.assertEqual((report.parent / "assets/dashboard.webp").read_bytes(), WEBP)
+        self.assertEqual(self.run_cli("publish", draft)["status"], "already_published")
 
     def test_title_image_link_and_model_id_do_not_hide_duplicate(self):
         self.run_cli("publish", self.draft())
@@ -171,24 +279,31 @@ class IssueTest(unittest.TestCase):
     def test_concurrent_publication_same_day(self):
         drafts = [self.draft(title="A"), self.draft(title="B")]
         processes = [subprocess.Popen(self.command("publish", draft),
-                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
                      for draft in drafts]
         for process in processes:
             process.communicate(timeout=15)
         self.assertEqual(sorted(process.returncode for process in processes), [0, 1])
         issue, = self.history()
         self.assertIn(Path(issue["path"]).read_bytes(), [draft.read_bytes() for draft in drafts])
-        self.assertEqual(len(list(self.root.iterdir())), 1)
+        expected = {Path(issue["path"]).parent.name}
+        if os.name == "nt":
+            expected.add(".ev-moto-insight.lock")
+        self.assertEqual({path.name for path in self.root.iterdir()}, expected)
 
     def test_concurrent_publication_across_days(self):
         drafts = [self.draft("2027-01-01"), self.draft("2027-01-02", text="同专题新标题")]
         processes = [subprocess.Popen(self.command("publish", draft),
-                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
                      for draft in drafts]
         for process in processes:
             process.communicate(timeout=15)
         self.assertEqual(sorted(process.returncode for process in processes), [0, 1])
-        self.assertEqual(len(self.history()), 1)
+        issue, = self.history()
+        expected = {Path(issue["path"]).parent.name}
+        if os.name == "nt":
+            expected.add(".ev-moto-insight.lock")
+        self.assertEqual({path.name for path in self.root.iterdir()}, expected)
 
 
 if __name__ == "__main__":

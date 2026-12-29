@@ -2,16 +2,21 @@
 """Read the issue history and publish one Markdown issue atomically."""
 
 import argparse
-import fcntl
+import hashlib
+import io
 import json
+import ntpath
 import os
 import re
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
-from datetime import date, datetime
-from pathlib import Path
-from zoneinfo import ZoneInfo
+import zlib
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path, PureWindowsPath
 
 
 DEFAULT_ROOT = Path.home() / "KnowledgeBase/02-Wiki/电动两轮车产品研究"
@@ -78,6 +83,11 @@ def read_document(data):
     return metadata, body
 
 
+def is_link(path):
+    return path.is_symlink() or (os.name == "nt" and path.exists() and
+                                 path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
 def read_history(root):
     issues = []
     if not root.exists():
@@ -86,7 +96,7 @@ def read_history(root):
         if not DATE_PATTERN.fullmatch(folder.name):
             continue
         report = archive_path(root, folder.name)
-        if folder.is_symlink() or report.is_symlink() or not report.is_file():
+        if is_link(folder) or is_link(report) or not report.is_file():
             raise ValueError(f"日期目录缺少有效归档报告：{folder}")
         metadata, body = read_document(report.read_bytes())
         if metadata["date"] != folder.name:
@@ -97,19 +107,51 @@ def read_history(root):
 
 
 def image_valid(data, suffix):
-    # sips can decode a truncated PNG or one mislabeled as JPEG.
     if suffix == ".png":
         if not data.startswith(b"\x89PNG\r\n\x1a\n") or not data.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82"):
             return False
+        position = 8
+        while position + 12 <= len(data):
+            if data[position + 4:position + 8] in {b"acTL", b"fcTL", b"fdAT"}:
+                return False
+            end = position + int.from_bytes(data[position:position + 4], "big") + 12
+            if (end > len(data) or zlib.crc32(data[position + 4:end - 4]) !=
+                    int.from_bytes(data[end - 4:end], "big")):
+                return False
+            position = end
+        if position != len(data):
+            return False
+        expected = "PNG"
     elif suffix in {".jpg", ".jpeg"}:
         if not data.startswith(b"\xff\xd8\xff") or not data.endswith(b"\xff\xd9"):
             return False
+        expected = "JPEG"
     elif suffix == ".webp":
         if (data[:4] != b"RIFF" or data[8:12] != b"WEBP" or
                 int.from_bytes(data[4:8], "little") + 8 != len(data)):
             return False
+        if data[12:16] == b"VP8X" and len(data) > 20 and data[20] & 2:
+            return False
+        expected = "WEBP"
     else:
         return False
+
+    try:
+        from PIL import Image
+    except ImportError:
+        if sys.platform != "darwin" or not Path("/usr/bin/sips").is_file():
+            raise ValueError("图片校验需要 Pillow，请运行 python -m pip install -r requirements.txt")
+    else:
+        try:
+            with Image.open(io.BytesIO(data)) as image:
+                if image.format != expected or getattr(image, "is_animated", False):
+                    return False
+                image.verify()
+            with Image.open(io.BytesIO(data)) as image:
+                image.load()
+            return True
+        except (OSError, ValueError, SyntaxError, EOFError, struct.error, Image.DecompressionBombError):
+            return False
 
     with tempfile.TemporaryDirectory() as temporary:
         source = Path(temporary) / f"source{suffix}"
@@ -124,15 +166,22 @@ def read_images(body, assets):
     matches = IMAGE_PATTERN.findall(body)
     if not matches or len(matches) != body.count("!["):
         raise ValueError("正文至少需要一张 Markdown 本地图片，格式为 ![描述](assets/文件名.jpg)")
-    if assets.is_symlink() or not assets.is_dir():
+    if is_link(assets) or not assets.is_dir():
         raise ValueError(f"缺少 assets 目录或目录是符号链接：{assets}")
     images = {}
+    filenames = set()
     for alt, reference in matches:
-        if not alt.strip() or not re.fullmatch(r"assets/[^/\\%\s()]+", reference):
+        if not alt.strip() or not re.fullmatch(r'assets/[^/\\%\s():<>"|?*\x00-\x1f]+', reference):
             raise ValueError(f"图片必须使用 assets 下的本地文件及非空描述：{reference}")
         name = reference[len("assets/"):]
+        if name in images:
+            continue
+        reserved = ntpath.isreserved(name) if hasattr(ntpath, "isreserved") else PureWindowsPath(name).is_reserved()
+        if reserved or name.casefold() in filenames:
+            raise ValueError(f"图片文件名不安全或重复：{reference}")
+        filenames.add(name.casefold())
         image = assets / name
-        if image.is_symlink() or not image.is_file():
+        if is_link(image) or not image.is_file():
             raise ValueError(f"图片缺失或路径不安全：{reference}")
         content = image.read_bytes()
         if not image_valid(content, image.suffix.lower()):
@@ -160,18 +209,107 @@ def check_duplicate(metadata, body, issues):
             raise ValueError(f"专题已归档，重访需要 update 和新的 covered：{prior['path']}")
 
 
-def publish(root, draft):
-    data = draft.read_bytes()
-    metadata, body = read_document(data)
-    images = read_images(body, draft.parent / "assets")
-    root.mkdir(parents=True, exist_ok=True)
-    report = archive_path(root, metadata["date"])
-    result = {"date": metadata["date"], "path": str(report), "summary": metadata["summary"]}
+def compact_archive(data, images):
+    try:
+        from PIL import Image, ImageOps, features
+        if not features.check("webp"):
+            raise ImportError
+    except ImportError:
+        raise ValueError("--compact 需要支持 WebP 的 Pillow，请运行 python -m pip install -r requirements.txt") from None
+
+    reserved = {name.casefold() for name in images}
+    compacted = {}
+    renamed = {}
+    for name, content in images.items():
+        path = Path(name)
+        if path.suffix.lower() == ".webp":
+            compacted[name] = content
+            continue
+        try:
+            with Image.open(io.BytesIO(content)) as image:
+                if max(image.size) > 16383:
+                    compacted[name] = content
+                    continue
+                oriented = ImageOps.exif_transpose(image)
+                output = io.BytesIO()
+                oriented.save(output, "WEBP", quality=88, exif=oriented.info.get("exif", b""),
+                              icc_profile=oriented.info.get("icc_profile", b""))
+        except (OSError, ValueError, OverflowError) as error:
+            raise ValueError(f"图片无法压缩：{name} ({error})") from None
+        replacement = output.getvalue()
+        if len(replacement) >= len(content):
+            compacted[name] = content
+            continue
+        candidate = path.with_suffix(".webp").name
+        number = 2
+        while candidate.casefold() in reserved:
+            candidate = f"{path.stem}-{number}.webp"
+            number += 1
+        reserved.add(candidate.casefold())
+        renamed[name] = candidate
+        compacted[candidate] = replacement
+
+    if not renamed:
+        return data, images
+    digest = hashlib.sha256(data)
+    for name in sorted(images):
+        digest.update(hashlib.sha256(images[name]).digest())
+    lines = data.decode("utf-8").splitlines(keepends=True)
+    end = next(i for i, line in enumerate(lines[1:], 1) if line.splitlines() == ["---"])
+    header = "".join(lines[:end])
+    if any(re.match(r"""^["']?ev_moto_source_sha256["']?\s*:""", line) for line in lines[1:end]):
+        raise ValueError("草稿不能包含 ev_moto_source_sha256 字段")
+    newline = lines[end][3:]
+    header += f"ev_moto_source_sha256: {digest.hexdigest()}{newline}"
+    body = "".join(lines[end + 1:])
+
+    def replace(match):
+        name = match[2][len("assets/"):]
+        return f"![{match[1]}](assets/{renamed.get(name, name)})"
+
+    report = header + lines[end] + IMAGE_PATTERN.sub(replace, body)
+    return report.encode("utf-8"), compacted
+
+
+@contextmanager
+def archive_lock(root):
+    if os.name == "nt":
+        import msvcrt
+        lock = root / ".ev-moto-insight.lock"
+        if is_link(lock):
+            raise ValueError(f"归档锁路径不安全：{lock}")
+        with lock.open("a+b") as file:
+            file.seek(0)
+            msvcrt.locking(file.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                file.seek(0)
+                msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
+        return
+
+    import fcntl
     directory = os.open(root, os.O_RDONLY)
     try:
         fcntl.flock(directory, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(directory)
+
+
+def publish(root, draft, compact=False):
+    data = draft.read_bytes()
+    metadata, body = read_document(data)
+    images = read_images(body, draft.parent / "assets")
+    if compact:
+        data, images = compact_archive(data, images)
+        _, body = read_document(data)
+    root.mkdir(parents=True, exist_ok=True)
+    report = archive_path(root, metadata["date"])
+    result = {"date": metadata["date"], "path": str(report), "summary": metadata["summary"]}
+    with archive_lock(root):
         issues = read_history(root)
-        if report.parent.exists() or report.parent.is_symlink():
+        if report.parent.exists() or is_link(report.parent):
             if (report.is_file() and report.read_bytes() == data and
                     read_images(body, report.parent / "assets") == images):
                 return {**result, "status": "already_published"}
@@ -185,26 +323,27 @@ def publish(root, draft):
                 (stage / "assets" / name).write_bytes(content)
             stage.rename(report.parent)
         return {**result, "status": "published"}
-    finally:
-        os.close(directory)
 
 
 def main():
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     history = commands.add_parser("history")
     history.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     publication = commands.add_parser("publish")
     publication.add_argument("draft", type=Path)
+    publication.add_argument("--compact", action="store_true", help="将图片转换为更小的 WebP 文件")
     publication.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     args = parser.parse_args()
     root = args.root.expanduser().resolve()
     try:
         if args.command == "history":
-            result = {"date": datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat(),
+            result = {"date": datetime.now(timezone(timedelta(hours=8))).date().isoformat(),
                       "issues": [issue for issue, _ in read_history(root)]}
         else:
-            result = publish(root, args.draft.expanduser())
+            result = publish(root, args.draft.expanduser(), args.compact)
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except (OSError, ValueError) as error:
         print(f"ev-moto-insight: {error}", file=sys.stderr)
